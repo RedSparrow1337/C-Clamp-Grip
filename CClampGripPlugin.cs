@@ -8,7 +8,7 @@ using Comfort.Common;
 using EFT;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion(CClampGrip.CClampGripPlugin.PluginVersion + ".0")]
 
 namespace CClampGrip
 {
@@ -104,9 +104,11 @@ namespace CClampGrip
         public static int Next(int current) { return 1 - current; }
     }
 
-    [BepInPlugin("com.redsparrow.cclampgrip", "C-Clamp Grip", "1.0.0")]
+    [BepInPlugin("com.redsparrow.cclampgrip", "C-Clamp Grip", CClampGripPlugin.PluginVersion)]
     public sealed class CClampGripPlugin : BaseUnityPlugin
     {
+        public const string PluginVersion = "1.1.0";
+
         sealed class FieldReader<T, TValue>
         {
             readonly FieldInfo field;
@@ -163,6 +165,7 @@ namespace CClampGrip
         ConfigEntry<bool> experimental;
         Vector3 lastOffset;
         float lastPercent = -1f;
+        float lastWidth;
         string PoseName(int index)
         {
             return index == 1 && rig.Hybrid && offsets.Amount > 0f ? "C-Clamp + Grip" : PoseMap.Names[index];
@@ -182,6 +185,7 @@ namespace CClampGrip
             try
             {
                 profiles = new SlotProfiles(Config);
+                profiles.Warning = text => Logger.LogWarning(text);
                 debug = Config.Bind("General", "Debug Mode", false, "Write detailed events to BepInEx/LogOutput.log. Leave this off during normal play.");
                 debug.SettingChanged += delegate { SetLogging(); };
                 SetLogging();
@@ -194,7 +198,7 @@ namespace CClampGrip
                     throw new MissingFieldException("EFT pose fields changed");
                 readTargets = new FieldReader<Player, Transform[]>(targetsField);
                 readGrip = new FieldReader<HandPoser, IWeaponGripPose>(gripField);
-                Logger.LogInfo("C-Clamp Grip 1.0.0 ready (optimized)");
+                Logger.LogInfo("C-Clamp Grip " + PluginVersion + " ready");
             }
             catch (Exception ex) { Logger.LogError(ex); enabled = false; }
         }
@@ -294,6 +298,7 @@ namespace CClampGrip
                 retry = Time.unscaledTime + 1f;
                 nextSync = retry;
             }
+            profiles.RefreshMenu();
         }
 
         bool Reject(string why, bool pressed)
@@ -338,7 +343,7 @@ namespace CClampGrip
         {
             if (rig != null && blend != null && !blend.Moving && choice == 1 && rig.Valid && blend.Target &&
                 targets != null && targets.Length > 0 && targets[0] == blend.Target)
-                blend.Adjust(offsets.Current, offsets.Amount);
+                blend.Adjust(offsets.Current, offsets.Amount, offsets.Width);
         }
 
         bool MainIronAds(Player player, Player.FirearmController fc)
@@ -404,15 +409,22 @@ namespace CClampGrip
 
         void Tick()
         {
-            if (!active.Value || !Singleton<GameWorld>.Instantiated || !Singleton<GameWorld>.Instance)
+            var world = active.Value && Singleton<GameWorld>.Instantiated ? Singleton<GameWorld>.Instance : null;
+            var p = world ? world.MainPlayer : null;
+            if (!p || !p.IsYourPlayer)
             {
                 if (rig != null) Release();
-                profiles.Sync(null);
+                profiles.Held = null;
+                if (!active.Value) profiles.Sync(null);
+                else if (Time.unscaledTime >= nextSync)
+                {
+                    nextSync = Time.unscaledTime + .5f;
+                    profiles.SyncMenu();
+                }
                 controller = null; overrideHand = tacticalSprint = null;
                 return;
             }
-            var p = Singleton<GameWorld>.Instance.MainPlayer;
-            var equipment = p && p.IsYourPlayer ? p.Equipment : null;
+            var equipment = p.Equipment;
             if (Time.unscaledTime >= nextSync || profiles.Changed(equipment))
             {
                 nextSync = Time.unscaledTime + .5f;
@@ -421,7 +433,7 @@ namespace CClampGrip
                 if (held != null && activeSignature != signature) Release();
                 profiles.Sync(equipment, held, signature);
             }
-            var fc = p && p.IsYourPlayer && p.FirstPersonPointOfView ? p.HandsController as Player.FirearmController : null;
+            var fc = p.FirstPersonPointOfView ? p.HandsController as Player.FirearmController : null;
             profiles.Held = fc ? fc.Item : null;
             var model = fc && p.PlayerBones && p.PlayerBones.WeaponRoot != null ? p.PlayerBones.WeaponRoot.Original : null;
             var poser = model && p.HandPosers != null && p.HandPosers.Length > 0 ? p.HandPosers[0] : null;
@@ -444,12 +456,13 @@ namespace CClampGrip
                 !fc.IsAiming && !suppressed && lastAim == null &&
                 (!p.ProceduralWeaponAnimation || !p.ProceduralWeaponAnimation.IsAiming)) return;
             Vector3 mm = offsets.Current;
-            if (verbose && (lastOffset != mm || lastPercent != offsets.Amount))
+            if (verbose && (lastOffset != mm || lastPercent != offsets.Amount || lastWidth != offsets.Width))
             {
                 lastOffset = mm; lastPercent = offsets.Amount;
-                Logger.LogInfo("Offset mm right/up/forward=" + mm.ToString("F2") + " blend=" + (rig.Hybrid ? lastPercent : 0f));
+                lastWidth = offsets.Width;
+                Logger.LogInfo("Offset mm right/up/forward=" + mm.ToString("F2") + " blend=" + (rig.Hybrid ? lastPercent : 0f) + " width=" + lastWidth);
             }
-            if (!moving && choice == 1) blend.Adjust(mm, offsets.Amount);
+            if (!moving && choice == 1) blend.Adjust(mm, offsets.Amount, offsets.Width);
             suppressed = MainIronAds(p, fc);
             if (next)
             {
@@ -476,7 +489,7 @@ namespace CClampGrip
                 choice = index;
                 Notice("-> " + PoseName(choice));
             }
-            bool complete = blend.Advance(Time.deltaTime, mm, offsets.Amount);
+            bool complete = blend.Advance(Time.deltaTime, mm, offsets.Amount, offsets.Width);
             if (complete && choice == 0) Assign(rig.OriginalTarget, rig.Original);
             else if (!ReferenceEquals(assigned, blend)) Assign(blend.Target, blend);
             if (complete) Notice(PoseName(choice));

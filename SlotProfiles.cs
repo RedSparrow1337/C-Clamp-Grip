@@ -1,5 +1,6 @@
 ﻿using System;
 using System.IO;
+using System.Reflection;
 using System.Collections.Generic;
 using BepInEx;
 using BepInEx.Bootstrap;
@@ -25,6 +26,7 @@ namespace CClampGrip
         public readonly ConfigEntry<float>[] Values;
         readonly ConfigEntry<bool> pendingHeight;
         public float Amount { get { return Values[3].Value; } }
+        public float Width { get { return Values[4].Value; } }
         public Vector3 Current { get { return new Vector3(Values[1].Value, Values[0].Value, Values[2].Value); } }
 
         public Offsets(ConfigFile store, string section, float initial, bool beforeDraw = false)
@@ -41,7 +43,9 @@ namespace CClampGrip
                 store.Bind(section, "Right mm", 0f, "Right"),
                 store.Bind(section, "Forward mm", 0f, "Forward"),
                 store.Bind(section, "Grip Blend", 100f, new ConfigDescription(
-                    "Combined pose strength", new AcceptableValueRange<float>(0f,100f)))
+                    "Combined pose strength", new AcceptableValueRange<float>(0f,100f))),
+                store.Bind(section, "Grip Width", 0f, new ConfigDescription(
+                    "Finger curl adjustment", new AcceptableValueRange<float>(-100f,100f)))
             };
         }
 
@@ -62,8 +66,8 @@ namespace CClampGrip
         readonly string[] signatures = new string[3];
         readonly EquipmentSlot[] slots = { EquipmentSlot.FirstPrimaryWeapon, EquipmentSlot.SecondPrimaryWeapon, EquipmentSlot.Holster };
         readonly string[] labels = { "Slot 1", "Slot 2", "Holster" };
-        const int Stride = 4;
-        readonly string[] axes = { "Height (mm)", "Left / Right (mm)", "Back / Forward (mm)", "Grip Blend" };
+        const int Stride = 5;
+        readonly string[] axes = { "Height (mm)", "Left / Right (mm)", "Back / Forward (mm)", "Grip Blend", "Grip Width" };
         readonly ConfigEntry<float>[] controls = new ConfigEntry<float>[Stride*3];
         readonly ConfigurationManagerAttributes[] tags = new ConfigurationManagerAttributes[Stride*3];
         readonly ConfigurationManagerAttributes[] headers = new ConfigurationManagerAttributes[3];
@@ -74,6 +78,9 @@ namespace CClampGrip
         readonly Weapon[] items = new Weapon[3];
         readonly string[] keys = new string[3];
         public Action<string> Log;
+        public Action<string> Warning;
+        Func<bool> displaying;
+        Action refreshStock;
         readonly ConfigEntry<AimRule> sightControl;
         ConfigEntry<AimRule> currentSight;
         bool syncing;
@@ -126,6 +133,7 @@ namespace CClampGrip
                 tags[i] = new ConfigurationManagerAttributes();
                 controls[i] = ui.Bind(labels[i/Stride], axes[axis], blend ? 100f : 0f,
                     new ConfigDescription(blend ? "At 0%, the hand uses the C-Clamp pose. At 100%, it uses the full blended pose. The setting is saved even if the model has no separate grip animation."
+                    : axis == 4 ? "Adjust finger curl in the C-Clamp animation. Negative values narrow the pose, positive values widen it. Zero keeps the original pose."
                     : "Adjust the hand position in model space. Positive values move the hand up, right or forward.",
                     new AcceptableValueRange<float>(blend ? 0f : -limit,limit), tags[i]));
                 controls[i].SettingChanged += delegate { Edited(index); };
@@ -245,9 +253,17 @@ namespace CClampGrip
             GUILayout.Label(Title(item) + (held ? "  •  In Hands" : ""));
         }
 
+        public void SyncMenu()
+        {
+            var context = EFT.UI.ItemUiContext.Instance;
+            var session = context ? context.ClientSession : null;
+            var profile = session == null ? null : session.Profile;
+            Sync(profile == null || profile.Inventory == null ? null : profile.Inventory.Equipment);
+        }
+
         public void Sync(InventoryEquipment equipment, Weapon active = null, string activeSignature = null)
         {
-            if (equipment == null && lastEquipment == null && !resync && !dirty) return;
+            if (equipment == null && lastEquipment == null && !resync) { RefreshMenu(); return; }
             lastEquipment = equipment;
             if (equipment == null) Held = null;
             for (int i=0; i<slots.Length; i++)
@@ -276,22 +292,53 @@ namespace CClampGrip
                     keys[i] = key;
                     values[i] = value;
                     if (Log != null) Log(labels[i] + (key == null ? "" : " — " + Title(item)) + " build=" + (key ?? "none") +
-                        (value == null ? "" : " right/up/forward=" + value.Current + " blend=" + value.Amount));
+                        (value == null ? "" : " right/up/forward=" + value.Current + " blend=" + value.Amount + " width=" + value.Width));
                 }
                 finally { syncing = false; }
             }
             resync = false;
             if (equipment == null) Flush(true);
+            RefreshMenu();
+        }
+
+        static bool RefreshBetterMenu()
+        {
+            PluginInfo plugin;
+            if (!Chainloader.PluginInfos.TryGetValue("com.mybutthasarash.betterbepinex", out plugin) || !plugin.Instance) return false;
+            var type = plugin.Instance.GetType();
+            const BindingFlags access = BindingFlags.NonPublic | BindingFlags.Public;
+            var active = type.GetProperty("Active", access | BindingFlags.Static);
+            var rebuild = type.GetMethod("RebuildModel", access | BindingFlags.Instance, null, Type.EmptyTypes, null);
+            if (active == null || rebuild == null || !(bool)active.GetValue(null, null)) return false;
+            rebuild.Invoke(plugin.Instance, null);
+            return true;
+        }
+
+        public void RefreshMenu()
+        {
             if (!dirty) return;
-            dirty = false;
-            PluginInfo manager;
-            if (Chainloader.PluginInfos.TryGetValue("com.bepis.bepinex.configurationmanager", out manager) && manager.Instance)
+            try
             {
-                var type = manager.Instance.GetType();
-                var visible = type.GetProperty("DisplayingWindow");
-                var refresh = type.GetMethod("BuildSettingList", Type.EmptyTypes);
-                if (visible != null && refresh != null && (bool)visible.GetValue(manager.Instance, null))
-                    refresh.Invoke(manager.Instance, null);
+                if (displaying == null)
+                {
+                    PluginInfo manager;
+                    if (!Chainloader.PluginInfos.TryGetValue("com.bepis.bepinex.configurationmanager", out manager) || !manager.Instance)
+                    {
+                        dirty = false;
+                        return;
+                    }
+                    var type = manager.Instance.GetType();
+                    refreshStock = (Action)Delegate.CreateDelegate(typeof(Action), manager.Instance, type.GetMethod("BuildSettingList", Type.EmptyTypes));
+                    displaying = (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), manager.Instance, type.GetProperty("DisplayingWindow").GetGetMethod());
+                }
+                if (!displaying()) return;
+                dirty = false;
+                if (!RefreshBetterMenu()) refreshStock();
+            }
+            catch (Exception ex)
+            {
+                dirty = false;
+                if (Warning != null) Warning("F12 refresh failed: " + ex.GetBaseException().Message);
             }
         }
 

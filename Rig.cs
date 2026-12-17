@@ -119,6 +119,8 @@ namespace CClampGrip
         float elapsed, duration;
         bool adjusted;
         float previousAmount = -1f;
+        float currentWidth;
+        Quaternion thumbCurl, baseCurl, middleCurl, tipCurl;
         Vector3 previousTrim, previousDelta;
         Quaternion previousAxes, previousWrist, previousCorrection;
         public bool IsCached { get { return true; } }
@@ -172,26 +174,45 @@ namespace CClampGrip
             position = rig.Anchor.InverseTransformVector(axes * (offset + mm * .001f));
         }
 
+        void SetWidth(float width)
+        {
+            currentWidth = width;
+            if (width == 0f) return;
+            float amount = -width * .01f;
+            thumbCurl = Quaternion.AngleAxis(48f * amount, Vector3.forward);
+            baseCurl = Quaternion.AngleAxis(60f * amount, Vector3.forward);
+            middleCurl = Quaternion.AngleAxis(144f * amount, Vector3.forward);
+            tipCurl = Quaternion.AngleAxis(72f * amount, Vector3.forward);
+        }
+
         Quaternion CombinedBone(int i, float amount, Quaternion thumbCorrection, bool reuse)
         {
             Quaternion q = CapturedPose.Bones[i];
-            if (amount <= 0f || i == 0) return q;
-            var source = rig.Finger(i);
-            if (reuse && sources[i].Equals(source) && (i != 1 || previousCorrection.Equals(thumbCorrection)))
-                return fingers[i];
-            sources[i] = source;
-            if (i == 1) q = thumbCorrection * q;
-            return Quaternion.Slerp(q, source, amount * PoseMap.BoneWeight(i));
+            if (i == 0) return q;
+            if (amount > 0f)
+            {
+                var source = rig.Finger(i);
+                if (reuse && sources[i].Equals(source) && (i != 1 || previousCorrection.Equals(thumbCorrection)))
+                    return fingers[i];
+                sources[i] = source;
+                if (i == 1) q = thumbCorrection * q;
+                q = Quaternion.Slerp(q, source, amount * PoseMap.BoneWeight(i));
+            }
+            if (currentWidth == 0f || i == 1) return q;
+            if (i < 4) return q * thumbCurl;
+            return q * (i % 3 == 1 ? baseCurl : i % 3 == 2 ? middleCurl : tipCurl);
         }
 
-        void Apply(float t, Vector3 mm, float percent, bool settled)
+        void Apply(float t, Vector3 mm, float percent, float width, bool settled)
         {
             var anchor = rig.Anchor;
             float amount = custom && rig.Hybrid ? Mathf.Clamp01(percent * .01f) : 0f;
             var axes = custom ? rig.Axes : Quaternion.identity;
             var delta = custom && rig.Follows ? rig.Wrist.position - anchor.position : default(Vector3);
             var wrist = amount > 0f ? rig.Wrist.rotation : Quaternion.identity;
-            bool reuse = settled && adjusted && previousAmount == amount;
+            bool widthChanged = currentWidth != width;
+            if (widthChanged) SetWidth(width);
+            bool reuse = settled && adjusted && previousAmount == amount && !widthChanged;
             if (reuse && !Target.hasChanged && previousTrim.Equals(mm) && previousDelta.Equals(delta) &&
                 previousAxes.Equals(axes) && previousWrist.Equals(wrist))
             {
@@ -219,7 +240,7 @@ namespace CClampGrip
                 previousWrist = wrist;
                 previousAmount = amount;
                 adjusted = true;
-                if (!rig.Hybrid) return;
+                if (!rig.Hybrid && !widthChanged) return;
             }
             else
             {
@@ -237,15 +258,15 @@ namespace CClampGrip
             previousCorrection = correction;
         }
 
-        public void Adjust(Vector3 mm, float percent)
+        public void Adjust(Vector3 mm, float percent, float width = 0f)
         {
-            Apply(1f, mm, percent, true);
+            Apply(1f, mm, percent, width, true);
         }
 
-        public bool Advance(float dt, Vector3 mm, float percent)
+        public bool Advance(float dt, Vector3 mm, float percent, float width = 0f)
         {
             elapsed += dt;
-            Apply(Mathf.SmoothStep(0f, 1f, elapsed / duration), mm, percent, false);
+            Apply(Mathf.SmoothStep(0f, 1f, elapsed / duration), mm, percent, width, false);
             Moving = elapsed < duration;
             return !Moving;
         }
