@@ -1,9 +1,9 @@
-﻿using System;
+using System;
 using System.IO;
 using System.Reflection;
 using System.Collections.Generic;
 using BepInEx;
-using BepInEx.Bootstrap;
+using BepInEx.Unity.IL2CPP;
 using BepInEx.Configuration;
 using EFT.InventoryLogic;
 using UnityEngine;
@@ -72,6 +72,8 @@ namespace CClampGrip
         readonly ConfigurationManagerAttributes[] tags = new ConfigurationManagerAttributes[Stride*3];
         readonly ConfigurationManagerAttributes[] headers = new ConfigurationManagerAttributes[3];
         public Weapon Held { private get; set; }
+        readonly ConfigEntry<GripStyle>[] selectors = new ConfigEntry<GripStyle>[3];
+        readonly ConfigurationManagerAttributes[] selectorTags = new ConfigurationManagerAttributes[3];
         readonly Offsets[] values = new Offsets[3];
         readonly Dictionary<string, Offsets> known = new Dictionary<string, Offsets>();
         readonly Dictionary<string, string> legacyKeys = new Dictionary<string, string>();
@@ -112,7 +114,7 @@ namespace CClampGrip
                 }
             }
             sightControl = ui.Bind("General", "Last sight", AimRule.Auto,
-                "Controls the pose for the last sight used. Auto detects the sight type. Iron temporarily restores the standard pose while aiming. Keep retains C-Clamp. Canted sights always retain C-Clamp.");
+                "Applies only when Keep pose while aiming is off. Auto detects the sight type. Iron temporarily restores the standard pose while aiming. Keep retains the selected pose. Canted sights always retain it.");
             sightControl.SettingChanged += delegate { if (!syncing && currentSight != null) currentSight.Value = sightControl.Value; };
             for (int i=0; i<slots.Length; i++)
             {
@@ -123,6 +125,11 @@ namespace CClampGrip
                 };
                 ui.Bind(labels[i], "Model", "", new ConfigDescription(
                     "Shows the item in this slot. The item you are holding is marked In Hands.", null, headers[i]));
+                selectorTags[i] = new ConfigurationManagerAttributes { Order = 90 };
+                selectors[i] = ui.Bind(labels[i], "Hand pose", GripStyle.Standard, new ConfigDescription(
+                    "Standard EFT, C-Clamp or Magpul Zhukov-U (FDE). F7 cycles these poses in raid. Adjustments are saved separately for each custom pose.",
+                    null, selectorTags[i]));
+                selectors[i].SettingChanged += delegate { SelectPose(slot); };
             }
             for (int i=0; i<controls.Length; i++)
             {
@@ -132,8 +139,8 @@ namespace CClampGrip
                 float limit = axis >= 2 ? 100f : 50f;
                 tags[i] = new ConfigurationManagerAttributes();
                 controls[i] = ui.Bind(labels[i/Stride], axes[axis], blend ? 100f : 0f,
-                    new ConfigDescription(blend ? "At 0%, the hand uses the C-Clamp pose. At 100%, it uses the full blended pose. The setting is saved even if the model has no separate grip animation."
-                    : axis == 4 ? "Adjust finger curl in the C-Clamp animation. Negative values narrow the pose, positive values widen it. Zero keeps the original pose."
+                    new ConfigDescription(blend ? "At 0%, the hand uses the selected pose. At 100%, it uses the full blended pose. The setting is saved even if the model has no separate grip animation."
+                    : axis == 4 ? "Adjust finger curl in the selected pose. Negative values narrow the pose, positive values widen it. Zero keeps the original pose."
                     : "Adjust the hand position in model space. Positive values move the hand up, right or forward.",
                     new AcceptableValueRange<float>(blend ? 0f : -limit,limit), tags[i]));
                 controls[i].SettingChanged += delegate { Edited(index); };
@@ -181,14 +188,22 @@ namespace CClampGrip
             return key;
         }
 
-        public ConfigEntry<bool> Choice(Weapon item, string key = null)
+        public ConfigEntry<GripStyle> Choice(Weapon item, string key)
         {
-            if (key == null) key = PoseMap.SelectionKey(Signature(item));
-            ConfigEntry<bool> existing;
-            if (store.TryGetEntry<bool>("GripByBuild", key, out existing)) return existing;
-            var legacy = store.Bind("Selections", item.Id, false, "C-Clamp");
+            if (store.TryGetEntry<GripStyle>("PoseByBuild", key, out var existing)) return existing;
             QueueSave(true);
-            return store.Bind("GripByBuild", key, legacy.Value, "C-Clamp");
+            var entry = PoseMap.BindChoice(store, item.Id, key);
+            entry.SettingChanged += delegate { resync = true; };
+            return entry;
+        }
+
+        void SelectPose(int slot)
+        {
+            if (syncing || keys[slot] == null) return;
+            var item = ItemAt(lastEquipment, slots[slot]);
+            if (item != null && Native.Same(item, items[slot]) && Matches(slot, item))
+                Choice(item, keys[slot]).Value = selectors[slot].Value;
+            resync = true;
         }
 
         Offsets Lookup(string key)
@@ -211,9 +226,10 @@ namespace CClampGrip
             return known[key] = profile;
         }
 
-        public Offsets Register(Weapon item, float initial, string key = null)
+        public Offsets Register(string build, GripStyle style, bool calibrated)
         {
-            if (key == null) key = PoseMap.SelectionKey(Signature(item));
+            string key = PoseMap.OffsetKey(build, style);
+            float initial = calibrated && style != GripStyle.ZhukovU ? 2f : 0f;
             var result = Lookup(key) ?? Create(key, initial);
             if (result.SetInitialHeight(initial)) resync = true;
             return result;
@@ -223,16 +239,13 @@ namespace CClampGrip
         static Weapon ItemAt(InventoryEquipment equipment, EquipmentSlot slot)
         {
             var container = equipment == null ? null : equipment.GetSlot(slot);
-            return container == null ? null : container.ContainedItem as Weapon;
+            return container == null ? null : container.ContainedItem?.TryCast<Weapon>();
         }
 
-        public bool Changed(InventoryEquipment equipment)
-        {
-            if (resync || equipment != lastEquipment) return true;
-            for (int i=0; i<slots.Length; i++)
-                if (!ReferenceEquals(items[i], ItemAt(equipment, slots[i]))) return true;
-            return false;
-        }
+        // A full inventory scan crosses the IL2CPP boundary. Poll twice per second
+        // unless the equipment object or a setting changed in the meantime.
+        public bool Changed(InventoryEquipment equipment) =>
+            resync || !Native.Same(equipment, lastEquipment);
 
         static string Title(Weapon item)
         {
@@ -249,7 +262,7 @@ namespace CClampGrip
         {
             var item = ItemAt(lastEquipment, slots[slot]);
             if (item == null || !PoseMap.Allowed(item.WeapClass)) { GUILayout.Label("—"); return; }
-            bool held = Held != null && (ReferenceEquals(Held, item) || Held.Id == item.Id);
+            bool held = Held != null && (Native.Same(Held, item) || Held.Id == item.Id);
             GUILayout.Label(Title(item) + (held ? "  •  In Hands" : ""));
         }
 
@@ -270,16 +283,18 @@ namespace CClampGrip
             {
                 var item = ItemAt(equipment, slots[i]);
                 string raw = item == null || !PoseMap.Allowed(item.WeapClass) ? null :
-                    (ReferenceEquals(item, active) && activeSignature != null ? activeSignature : Signature(item));
+                    (Native.Same(item, active) && activeSignature != null ? activeSignature : Signature(item));
                 string key = raw == null ? null : (raw == signatures[i] ? keys[i] : PoseMap.SelectionKey(raw));
-                var value = key == null ? null : Lookup(key);
+                var style = key == null ? GripStyle.Standard : Choice(item, key).Value;
+                var value = key == null ? null : Lookup(PoseMap.OffsetKey(key, style));
                 signatures[i] = raw;
-                if (!resync && ReferenceEquals(items[i], item) && keys[i] == key && values[i] == value) continue;
+                if (!resync && Native.Same(items[i], item) && keys[i] == key && values[i] == value && selectors[i].Value == style) continue;
                 if (headers[i].Browsable != (key != null)) dirty = true;
-                headers[i].Browsable = key != null;
+                selectorTags[i].Browsable = headers[i].Browsable = key != null;
                 syncing = true;
                 try
                 {
+                    selectors[i].Value = style;
                     for (int axis=0; axis<Stride; axis++)
                     {
                         int index = i*Stride+axis;
@@ -304,7 +319,7 @@ namespace CClampGrip
         static bool RefreshBetterMenu()
         {
             PluginInfo plugin;
-            if (!Chainloader.PluginInfos.TryGetValue("com.mybutthasarash.betterbepinex", out plugin) || !plugin.Instance) return false;
+            if (!IL2CPPChainloader.Instance.Plugins.TryGetValue("com.mybutthasarash.betterbepinex", out plugin) || plugin.Instance == null) return false;
             var type = plugin.Instance.GetType();
             const BindingFlags access = BindingFlags.NonPublic | BindingFlags.Public;
             var active = type.GetProperty("Active", access | BindingFlags.Static);
@@ -322,7 +337,7 @@ namespace CClampGrip
                 if (displaying == null)
                 {
                     PluginInfo manager;
-                    if (!Chainloader.PluginInfos.TryGetValue("com.bepis.bepinex.configurationmanager", out manager) || !manager.Instance)
+                    if (!IL2CPPChainloader.Instance.Plugins.TryGetValue("com.bepis.bepinex.configurationmanager", out manager) || manager.Instance == null)
                     {
                         dirty = false;
                         return;
@@ -349,19 +364,21 @@ namespace CClampGrip
             string key = keys[slot];
             if (syncing || key == null) return;
             var item = ItemAt(lastEquipment, slots[slot]);
-            if (item != items[slot] || item == null || !Matches(slot, item))
+            if (!Native.Same(item, items[slot]) || item == null || !Matches(slot, item))
             {
                 resync = true;
                 return;
             }
-            var profile = values[slot] ?? Lookup(key) ?? Create(key, 0f, true);
+            var style = selectors[slot].Value;
+            var offsetKey = PoseMap.OffsetKey(key, style);
+            var profile = Lookup(offsetKey) ?? Create(offsetKey, 0f, true);
             syncing = true;
             try
             {
                 float setting = controls[index].Value;
                 if (axis != 0 || !profile.SetInitialHeight(setting)) profile.Values[axis].Value = setting;
                 for (int i=0; i<values.Length; i++)
-                    if (keys[i] == key)
+                    if (keys[i] == key && selectors[i].Value == style)
                     {
                         values[i] = profile;
                         controls[i*Stride+axis].Value = setting;

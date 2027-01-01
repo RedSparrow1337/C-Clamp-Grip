@@ -1,8 +1,10 @@
-﻿using System;
+using System;
 using System.Reflection;
-using System.Linq.Expressions;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Logging;
+using TransformArray = Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<UnityEngine.Transform>;
+using KeyboardShortcut = BepInEx.Unity.IL2CPP.Configuration.KeyboardShortcut;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
@@ -12,6 +14,7 @@ using UnityEngine;
 
 namespace CClampGrip
 {
+    public enum GripStyle { Standard, CClamp, ZhukovU }
     public enum AimRule { Auto, Iron, Keep }
 
     public static class PoseMap
@@ -20,7 +23,7 @@ namespace CClampGrip
         public const int NativeSlot = 2;
         const string Upper = "handguard_ar15_colt_m4_length_std(Clone)";
         const string Lower = "handguard_ar15_colt_m4_length_std_lower(Clone)";
-        public static readonly string[] Names = { "Standard (EFT)", "C-Clamp" };
+        public static readonly string[] Names = { "Standard (EFT)", "C-Clamp", "Zhukov-U (FDE)" };
 
         public static int Slot(string parent, string type)
         {
@@ -96,58 +99,38 @@ namespace CClampGrip
             return !havePose && !haveTarget && haveReference && haveMarker;
         }
 
-        public static int Request(int current, bool saved, bool suppress)
+        public static ConfigEntry<GripStyle> BindChoice(ConfigFile store, string itemId, string key)
         {
-            int destination = saved && !suppress ? 1 : 0;
+            var legacy = store.Bind("Selections", itemId, false, "C-Clamp");
+            var old = store.Bind("GripByBuild", key, legacy.Value, "C-Clamp");
+            var entry = store.Bind("PoseByBuild", key, old.Value ? GripStyle.CClamp : GripStyle.Standard, "Left hand pose");
+            if (!Enum.IsDefined(entry.Value)) entry.Value = GripStyle.Standard;
+            return entry;
+        }
+
+        public static string OffsetKey(string key, GripStyle style) =>
+            style == GripStyle.ZhukovU ? "ZhukovU " + key : key;
+
+        public static bool SuppressForAim(bool keep, bool hideForSight) => !keep && hideForSight;
+
+        public static int Request(int current, GripStyle saved, bool suppress)
+        {
+            int destination = suppress ? 0 : (int)saved;
             return destination == current ? -1 : destination;
         }
-        public static int Next(int current) { return 1 - current; }
+        public static GripStyle Next(GripStyle current) => (GripStyle)(((int)current + 1) % Names.Length);
     }
 
-    [BepInPlugin("com.redsparrow.cclampgrip", "C-Clamp Grip", CClampGripPlugin.PluginVersion)]
-    public sealed class CClampGripPlugin : BaseUnityPlugin
+    internal sealed class GripController
     {
-        public const string PluginVersion = "1.1.0";
-
-        sealed class FieldReader<T, TValue>
-        {
-            readonly FieldInfo field;
-            Func<T, TValue> read;
-
-            public FieldReader(FieldInfo field)
-            {
-                this.field = field;
-                try
-                {
-                    var target = Expression.Parameter(typeof(T), "target");
-                    read = Expression.Lambda<Func<T, TValue>>(Expression.Field(target, field), target).Compile();
-                }
-                catch (Exception) { read = null; }
-            }
-
-            public TValue Get(T target)
-            {
-                if (read != null)
-                {
-                    try { return read(target); }
-                    catch (MemberAccessException) { read = null; }
-                }
-                return (TValue)field.GetValue(target);
-            }
-        }
-
-        const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
-        readonly FieldInfo targetsField = typeof(Player).GetField("_ikTargets", Private);
-        readonly FieldInfo gripField = typeof(HandPoser).GetField("_currentGrip", Private);
-        FieldReader<Player, Transform[]> readTargets;
-        FieldReader<HandPoser, IWeaponGripPose> readGrip;
-        ConfigEntry<bool> active, hud, debug;
+        readonly ManualLogSource Logger;
+        ConfigEntry<bool> active, hud, debug, keepAiming;
         ConfigEntry<KeyboardShortcut> cycle;
         ConfigEntry<float> seconds;
         Player.FirearmController owner;
         Transform root;
         HandPoser hand;
-        Transform[] targets;
+        TransformArray targets;
         Rig rig;
         Offsets offsets;
         Transform aimBone;
@@ -160,15 +143,15 @@ namespace CClampGrip
         bool sightWarning;
         string lastAim;
         SlotProfiles profiles;
-        ConfigEntry<bool> preferred;
-        float nextSync;
+        ConfigEntry<GripStyle> preferred;
+        float nextSync, resumeAt;
         ConfigEntry<bool> experimental;
         Vector3 lastOffset;
         float lastPercent = -1f;
         float lastWidth;
         string PoseName(int index)
         {
-            return index == 1 && rig.Hybrid && offsets.Amount > 0f ? "C-Clamp + Grip" : PoseMap.Names[index];
+            return PoseMap.Names[index] + (index != 0 && rig.Hybrid && offsets.Amount > 0f ? " + Grip" : "");
         }
         Blend blend;
         IWeaponGripPose assigned;
@@ -180,27 +163,21 @@ namespace CClampGrip
         FieldInfo stanceField;
         object controller;
 
-        void Awake()
+        public GripController(ConfigFile Config, ManualLogSource logger)
         {
-            try
-            {
-                profiles = new SlotProfiles(Config);
-                profiles.Warning = text => Logger.LogWarning(text);
-                debug = Config.Bind("General", "Debug Mode", false, "Write detailed events to BepInEx/LogOutput.log. Leave this off during normal play.");
-                debug.SettingChanged += delegate { SetLogging(); };
-                SetLogging();
-                active = Config.Bind("General", "Enabled", true, "Enable C-Clamp Grip and pose switching.");
-                cycle = Config.Bind("General", "Next pose", new KeyboardShortcut(KeyCode.F7), "Switch between the standard EFT pose and C-Clamp.");
-                seconds = Config.Bind("General", "Seconds", 0.35f, new ConfigDescription("Set how long the transition between poses takes, in seconds.", new AcceptableValueRange<float>(0.1f, 1.5f), new ConfigurationManagerAttributes { Browsable = true, DispName = "Transition Time (s)" }));
-                experimental = Config.Bind("General", "Experimental profiles", true, "Allow pose switching on other compatible models.");
-                hud = Config.Bind("General", "HUD", true, "Show a brief on-screen notification when the pose changes.");
-                if (targetsField == null || targetsField.FieldType != typeof(Transform[]) || gripField == null || gripField.FieldType != typeof(IWeaponGripPose))
-                    throw new MissingFieldException("EFT pose fields changed");
-                readTargets = new FieldReader<Player, Transform[]>(targetsField);
-                readGrip = new FieldReader<HandPoser, IWeaponGripPose>(gripField);
-                Logger.LogInfo("C-Clamp Grip " + PluginVersion + " ready");
-            }
-            catch (Exception ex) { Logger.LogError(ex); enabled = false; }
+            Logger = logger;
+            profiles = new SlotProfiles(Config);
+            profiles.Warning = text => Logger.LogWarning(text);
+            debug = Config.Bind("General", "Debug Mode", false, "Write detailed events to BepInEx/LogOutput.log. Leave this off during normal play.");
+            debug.SettingChanged += delegate { SetLogging(); };
+            SetLogging();
+            active = Config.Bind("General", "Enabled", true, "Enable C-Clamp Grip and pose switching.");
+            keepAiming = Config.Bind("General", "Keep pose while aiming", true,
+                "Keep the selected grip with all sights, including iron sights. Disable to use Last sight rules.");
+            cycle = Config.Bind("General", "Next pose", new KeyboardShortcut(KeyCode.F7), "Cycle Standard (EFT), C-Clamp and Zhukov-U (FDE).");
+            seconds = Config.Bind("General", "Seconds", 0.35f, new ConfigDescription("Set how long the transition between poses takes, in seconds.", new AcceptableValueRange<float>(0.1f, 1.5f), new ConfigurationManagerAttributes { Browsable = true, DispName = "Transition Time (s)" }));
+            experimental = Config.Bind("General", "Experimental profiles", true, "Allow pose switching on other compatible models.");
+            hud = Config.Bind("General", "HUD", true, "Show a brief on-screen notification when the pose changes.");
         }
 
         void SetLogging()
@@ -210,10 +187,11 @@ namespace CClampGrip
             lastPercent = -1f;
         }
 
-        void Start()
+        public void Start()
         {
+            ZhukovPose.Initialize(Logger);
             PluginInfo plugin;
-            if (Chainloader.PluginInfos.TryGetValue("com.fontaine.spt-stance-overhaul", out plugin) && plugin.Instance)
+            if (IL2CPPChainloader.Instance.Plugins.TryGetValue("com.fontaine.spt-stance-overhaul", out plugin) && plugin.Instance != null)
                 stanceField = plugin.Instance.GetType().GetField("StanceControllerInstance", BindingFlags.Static | BindingFlags.Public);
         }
 
@@ -240,7 +218,7 @@ namespace CClampGrip
             if (debug.Value) Logger.LogInfo(message);
         }
 
-        void OnGUI()
+        public void OnGUI()
         {
             if (hud != null && hud.Value && active.Value && Time.unscaledTime < showUntil && message != null)
                 GUI.Box(new Rect((Screen.width - 320) / 2f, Screen.height * 0.78f, 320, 28), message);
@@ -258,11 +236,11 @@ namespace CClampGrip
         {
             if (rig != null && blend != null)
             {
-                if (targets != null && targets.Length > 0 && ReferenceEquals(targets[0], blend.Target))
+                if (targets != null && targets.Length > 0 && Native.Same(targets[0], blend.Target))
                     targets[0] = rig.OriginalTarget ? rig.OriginalTarget : null;
-                if (hand && ReferenceEquals(readGrip.Get(hand), blend))
+                if (hand && Native.Same(hand._currentGrip, blend.Pose))
                     hand.SetGrip(rig.OriginalTarget ? rig.Original : null);
-                if (blend.Target) Destroy(blend.Target.gameObject);
+                if (blend.Target) UnityEngine.Object.Destroy(blend.Target.gameObject);
             }
             rig = null; offsets = null; blend = null; suppressed = false; lastAim = null; targets = null;
             owner = null; hand = null; root = null; aimBone = null; aimRule = null; adsLogged = false;
@@ -277,26 +255,27 @@ namespace CClampGrip
             catch (Exception ex) { Logger.LogError(ex); }
         }
 
-        void OnDisable()
+        public void OnDisable()
         {
             SaveSettings(true);
             Release();
             if (profiles != null) profiles.Sync(null);
         }
 
-        void OnApplicationQuit() { SaveSettings(true); }
-        void OnApplicationFocus(bool focused) { if (!focused) SaveSettings(true); }
+        public void OnApplicationQuit() { SaveSettings(true); }
+        public void OnApplicationFocus(bool focused) { if (!focused) SaveSettings(true); }
 
-        void Update()
+        public void Update()
         {
             SaveSettings(false);
+            if (Time.unscaledTime < resumeAt) return;
             try { Tick(); }
             catch (Exception ex)
             {
                 Logger.LogError(ex);
                 Release();
                 retry = Time.unscaledTime + 1f;
-                nextSync = retry;
+                resumeAt = nextSync = retry;
             }
             profiles.RefreshMenu();
         }
@@ -310,19 +289,19 @@ namespace CClampGrip
             return false;
         }
 
-        bool Bind(Player p, Player.FirearmController fc, Transform model, HandPoser poser, Transform[] live, bool pressed)
+        bool Bind(Player p, Player.FirearmController fc, Transform model, HandPoser poser, TransformArray live, bool pressed)
         {
             if (!PoseMap.Allowed(fc.Item.WeapClass)) return Reject("Unsupported model", pressed);
             string id = fc.Item.TemplateId.ToString();
-            var original = readGrip.Get(poser);
+            var original = poser._currentGrip;
             var found = Rig.Read(p, model, poser, live[0], original);
             if (found == null) return Reject("Waiting for hand animation " + id, pressed);
             found.Calibrated = id == PoseMap.Id && PoseMap.Slot(found.Anchor.parent.name, "Common") == PoseMap.NativeSlot;
             if (!found.Calibrated && !experimental.Value) return Reject("Experimental profiles are disabled", pressed);
             modelKey = id; activeSignature = SlotProfiles.Signature(fc.Item);
             string key = PoseMap.SelectionKey(activeSignature);
-            offsets = profiles.Register(fc.Item, found.Calibrated ? 2f : 0f, key);
             preferred = profiles.Choice(fc.Item, key);
+            offsets = profiles.Register(key, preferred.Value, found.Calibrated);
             nextSync = 0;
             owner = fc; root = model; hand = poser; targets = live; rig = found;
             if (debug.Value)
@@ -335,13 +314,14 @@ namespace CClampGrip
             }
             assigned = original; assignedTarget = live[0];
             reason = null;
-            if (!preferred.Value) Notice(PoseName(choice));
+            if (preferred.Value == GripStyle.Standard) Notice(PoseName(choice));
+            if (preferred.Value == GripStyle.ZhukovU && !ZhukovPose.Available) Notice("Zhukov-U unavailable. Check log.");
             return true;
         }
 
-        void LateUpdate()
+        public void LateUpdate()
         {
-            if (rig != null && blend != null && !blend.Moving && choice == 1 && rig.Valid && blend.Target &&
+            if (rig != null && blend != null && !blend.Moving && choice != 0 && rig.Valid && blend.Target &&
                 targets != null && targets.Length > 0 && targets[0] == blend.Target)
                 blend.Adjust(offsets.Current, offsets.Amount, offsets.Width);
         }
@@ -386,12 +366,12 @@ namespace CClampGrip
                     aimBone = scope.Bone; lastMode = modeId; lastIndex = pwa.AimIndex;
                     adsLogged = false;
                 }
-                bool alignment = scope.AlignIfAvailable || mod is EFT.InventoryLogic.IronSight;
+                bool alignment = scope.AlignIfAvailable || mod?.TryCast<EFT.InventoryLogic.IronSight>() != null;
                 bool hide = PoseMap.Iron(alignment, side, optic, collimator, aimRule.Value);
                 string kind = side ? "side" : hide ? "iron" : "optic/collimator";
                 if (debug.Value && (kind != lastAim || !adsLogged))
                 {
-                    Logger.LogInfo("ADS " + kind + " bone=" + scope.Bone.name + " angle=" + angle +
+                    Logger.LogInfo("ADS " + kind + " keepPose=" + keepAiming.Value + " bone=" + scope.Bone.name + " angle=" + angle +
                         " mod=" + (mod == null ? "none" : mod.GetType().Name) + " mode=" + modeId +
                         " alignment=" + alignment + " optic=" + optic + " dot=" + collimator + " rule=" + aimRule.Value);
                     lastAim = kind; adsLogged = true;
@@ -433,13 +413,14 @@ namespace CClampGrip
                 if (held != null && activeSignature != signature) Release();
                 profiles.Sync(equipment, held, signature);
             }
-            var fc = p.FirstPersonPointOfView ? p.HandsController as Player.FirearmController : null;
+            var fc = p.FirstPersonPointOfView ? p.HandsController?.TryCast<Player.FirearmController>() : null;
             profiles.Held = fc ? fc.Item : null;
             var model = fc && p.PlayerBones && p.PlayerBones.WeaponRoot != null ? p.PlayerBones.WeaponRoot.Original : null;
-            var poser = model && p.HandPosers != null && p.HandPosers.Length > 0 ? p.HandPosers[0] : null;
-            var live = poser ? readTargets.Get(p) : null;
-            if (rig != null && (!fc || !poser || owner != fc || model != root || poser != hand || live != targets ||
-                live == null || live.Length == 0 || live[0] != assignedTarget || !rig.Valid || (blend != null && !blend.Target) || !ReferenceEquals(readGrip.Get(hand), assigned)))
+            var posers = model ? p.HandPosers : null;
+            var poser = posers != null && posers.Length > 0 ? posers[0] : null;
+            var live = poser ? p._ikTargets : null;
+            if (rig != null && (!fc || !poser || owner != fc || model != root || poser != hand || !Native.Same(live, targets) ||
+                live == null || live.Length == 0 || live[0] != assignedTarget || !rig.Valid || (blend != null && !blend.Target) || !Native.Same(hand._currentGrip, assigned)))
                 Release();
             if (!poser || live == null || live.Length == 0 || fc.Item == null) return;
             bool input = Application.isFocused && !Cursor.visible && Time.timeScale > 0;
@@ -452,7 +433,7 @@ namespace CClampGrip
             if ((!rig.Calibrated && !experimental.Value) || fc.IsInLauncherMode()) { Release(); return; }
             bool moving = blend != null && blend.Moving;
             bool verbose = debug.Value;
-            if (!next && !moving && choice == 0 && !preferred.Value && !verbose &&
+            if (!next && !moving && choice == 0 && preferred.Value == GripStyle.Standard && !verbose &&
                 !fc.IsAiming && !suppressed && lastAim == null &&
                 (!p.ProceduralWeaponAnimation || !p.ProceduralWeaponAnimation.IsAiming)) return;
             Vector3 mm = offsets.Current;
@@ -462,16 +443,19 @@ namespace CClampGrip
                 lastWidth = offsets.Width;
                 Logger.LogInfo("Offset mm right/up/forward=" + mm.ToString("F2") + " blend=" + (rig.Hybrid ? lastPercent : 0f) + " width=" + lastWidth);
             }
-            if (!moving && choice == 1) blend.Adjust(mm, offsets.Amount, offsets.Width);
-            suppressed = MainIronAds(p, fc);
+            if (!moving && choice != 0) blend.Adjust(mm, offsets.Amount, offsets.Width);
+            suppressed = PoseMap.SuppressForAim(keepAiming.Value, (!keepAiming.Value || verbose) && MainIronAds(p, fc));
             if (next)
             {
-                preferred.Value = !preferred.Value;
+                GripStyle nextStyle = PoseMap.Next(preferred.Value);
+                preferred.Value = nextStyle == GripStyle.ZhukovU && !ZhukovPose.Available
+                    ? GripStyle.Standard : nextStyle;
                 SaveSettings(true);
                 if (verbose) Logger.LogInfo("F7 saved " + preferred.Definition.Key + "=" + preferred.Value);
-                if (suppressed) Notice(preferred.Value ? "C-Clamp will return after aiming" : "Standard (EFT)");
+                if (suppressed) Notice(PoseName((int)preferred.Value) + " after aiming");
             }
-            int request = PoseMap.Request(choice, preferred.Value, suppressed);
+            int request = PoseMap.Request(choice, preferred.Value,
+                suppressed || (preferred.Value == GripStyle.ZhukovU && !ZhukovPose.Available));
             if (request < 0 && !moving) return;
             if (fc.IsInReloadOperation() || fc.IsInSpawnOperation() || fc.IsInRemoveOperation() ||
                 fc.IsInInteraction() || p.IsSprintEnabled || (p.LeftHandInteractionTarget && p.ThirdIkWeight.Value > 0.01f) ||
@@ -483,19 +467,22 @@ namespace CClampGrip
             if (request >= 0)
             {
                 int index = request;
+                if (index != 0)
+                {
+                    offsets = profiles.Register(preferred.Definition.Key, (GripStyle)index, rig.Calibrated);
+                    mm = offsets.Current;
+                }
                 if (verbose) Logger.LogInfo("Pose change: " + (next ? "F7" : suppressed ? "iron ADS" : "restore"));
                 if (blend == null) blend = new Blend(rig);
-                blend.Begin(ReferenceEquals(assigned,blend), index, suppressed ? Mathf.Min(.16f,seconds.Value) : seconds.Value);
+                blend.Begin(Native.Same(assigned, blend.Pose), index, suppressed ? Mathf.Min(.16f,seconds.Value) : seconds.Value);
                 choice = index;
                 Notice("-> " + PoseName(choice));
             }
             bool complete = blend.Advance(Time.deltaTime, mm, offsets.Amount, offsets.Width);
             if (complete && choice == 0) Assign(rig.OriginalTarget, rig.Original);
-            else if (!ReferenceEquals(assigned, blend)) Assign(blend.Target, blend);
-            if (complete) Notice(PoseName(choice));
+            else if (!Native.Same(assigned, blend.Pose)) Assign(blend.Target, blend.Pose);
+            if (complete) Notice(choice == 0 && !ZhukovPose.Available && !suppressed
+                ? "Standard (Zhukov-U unavailable)" : PoseName(choice));
         }
     }
 }
-
-
-

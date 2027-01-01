@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>2.0.0</Version>
+    <GenerateAssemblyVersionAttribute>false</GenerateAssemblyVersionAttribute>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SptRoot Condition="'$(SptRoot)' == '' and Exists('D:\SPT5\BepInEx\interop')">D:\SPT5</SptRoot>
+    <SptRoot Condition="'$(SptRoot)' == ''">$(MSBuildProjectDirectory)\..</SptRoot>
+    <Bep>$(SptRoot)\BepInEx</Bep>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Reference Include="$(Bep)\core\BepInEx.Core.dll;$(Bep)\core\BepInEx.Unity.IL2CPP.dll;$(Bep)\core\Il2CppInterop.Runtime.dll;$(Bep)\core\Il2CppInterop.Common.dll" Private="false" />
+    <Reference Include="$(Bep)\interop\Assembly-CSharp.dll;$(Bep)\interop\Sirenix.Serialization.dll;$(Bep)\interop\Comfort*.dll;$(Bep)\interop\Il2Cppmscorlib.dll;$(Bep)\interop\Il2CppSystem*.dll;$(Bep)\interop\Diz.*.dll;$(Bep)\interop\UnityEngine.*Module.dll" Private="false" />
+  </ItemGroup>
+</Project>

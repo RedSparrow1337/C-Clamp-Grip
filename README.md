@@ -1,8 +1,39 @@
-# C-Clamp Grip 1.0.0
+# C-Clamp Grip 2.0.0 для SPT 5.0.1
 
-A first-person animation plugin for SPT 4.1.6. Use F7 to switch poses and F12 to adjust the active build's settings.
+Клиентский мод от первого лица. Порт исходников RedSparrow1337 для Windows, BepInEx IL2CPP и .NET 10. Собран на библиотеках клиента 1.3.5.1.48982.
 
+## Установка
 
-## Install
+Закройте игру. Из архива мода скопируйте папку BepInEx в корневую папку SPT. Должна остаться одна копия `BepInEx\plugins\CClampGrip\CClampGrip.dll`. Серверный мод не требуется. Для удаления достаточно убрать эту DLL при закрытой игре.
 
-Close the game. Copy `bin\CClampGrip.dll` into `BepInEx\plugins\CClampGrip` under the SPT directory. Keep only one copy of the plugin in the plugins folder. Mod GUID: `com.redsparrow.cclampgrip`. Settings are stored in `com.redsparrow.cclampgrip.cfg` and profiles in `com.redsparrow.cclampgrip.profiles.cfg` under `BepInEx\config`.
+## Выбор хвата
+
+* В рейде с оружием в руках нажимайте **F7**. Порядок переключения — Standard (EFT) → C-Clamp → Zhukov-U (FDE) → Standard (EFT).
+* В **F12 → C-Clamp Grip → Slot 1 / Slot 2 → Hand pose** доступны Standard, CClamp и ZhukovU. Слот отображается при наличии совместимого оружия. В главном меню нужно дождаться загрузки экипировки.
+* Настройки сохраняются по сочетанию оружия, цевья и передней рукоятки. Для C-Clamp и Zhukov-U предусмотрены отдельные настройки. В режиме Standard ползунки относятся к C-Clamp и не изменяют штатную позу.
+* **Height**, **Left / Right** и **Back / Forward** задают сдвиг в миллиметрах. **Grip Width** регулирует сгиб пальцев. **Grip Blend** смешивает позу с хватом передней рукоятки, если она установлена. Для исходной формы пальцев Zhukov-U выставьте Grip Blend и Grip Width в 0.
+* **Keep pose while aiming** по умолчанию включено. При прицеливании хват сохраняется с любым прицелом, включая механический. Чтобы вернуться к прежним правилам **Last sight**, отключите эту опцию. Во время перезарядки и спринта смена хвата может откладываться.
+* Оставьте **Experimental profiles** включённым для АК и других моделей за пределами исходной калибровки M4A1. Пистолеты и револьверы исключены.
+
+## Поза Zhukov-U
+
+При запуске мод читает штатную позу левой руки Common прямо из файла Magpul Zhukov-U (FDE) в клиенте SPT 5.0.1 для Windows. Покупать или устанавливать цевьё на оружие не нужно. Для других цевий сохраняется продольная точка хвата оружия. Из-за различий в размерах может понадобиться подстройка сдвига в F12. На самом Zhukov-U штатный и дополнительный варианты могут совпадать.
+
+При успешной загрузке в `BepInEx\LogOutput.log` появится строка `Zhukov-U (FDE) ready: left Common grip, 16 bones.` Если файл недоступен, F7 переключает только обычный хват и C-Clamp. Для диагностики включите **Debug Mode**.
+
+Файлы настроек находятся в `BepInEx\config` — `com.redsparrow.cclampgrip.cfg` и `com.redsparrow.cclampgrip.profiles.cfg`. Поддерживается чтение выбора из старых профилей C-Clamp.
+
+## Сборка и проверки
+
+Храните проект отдельно от игры. Путь к SPT по умолчанию — `D:\SPT5`. Требуется .NET SDK 10 и уже созданные сборки BepInEx/interop. Из папки проекта выполните
+
+```powershell
+dotnet build -c Release
+dotnet run --project tests -c Release
+python tests/check_pose.py
+```
+
+Последняя проверка требует UnityPy. Результат сборки — `bin\Release\net10.0\CClampGrip.dll`. Для другого пути укажите корень игры через `-p:SptRoot=...` при сборке и передайте его аргументом тестам.
+
+Автоматические проверки охватывают логику выбора, настройки и структуру модели.
+

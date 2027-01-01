@@ -1,5 +1,5 @@
-﻿using System;
-using System.Reflection;
+using System;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using EFT;
 using UnityEngine;
 
@@ -7,15 +7,10 @@ namespace CClampGrip
 {
     internal sealed class Rig
     {
-        const BindingFlags Fields = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-        static readonly FieldInfo palms = typeof(HandPoser).GetField("_firstPersonPalm", Fields);
-        static readonly FieldInfo markers = typeof(Player).GetField("_markers", Fields);
-        static readonly FieldInfo references = typeof(Player).GetField("_gripReferences", Fields);
-
         public Transform Anchor, OriginalTarget, Wrist, Frame;
         public IWeaponGripPose Original;
         public bool Calibrated, Fallback, Hybrid;
-        Transform[] animated;
+        Il2CppReferenceArray<Transform> animated;
         public bool Follows { get { return OriginalTarget && OriginalTarget != Anchor; } }
         public bool Valid
         {
@@ -32,9 +27,8 @@ namespace CClampGrip
             return Original[i];
         }
 
-        static Transform First(FieldInfo field, Player player)
+        static Transform First(Il2CppReferenceArray<Transform> a)
         {
-            var a = field == null ? null : field.GetValue(player) as Transform[];
             return a == null || a.Length == 0 ? null : a[0];
         }
 
@@ -66,7 +60,7 @@ namespace CClampGrip
         public static Rig Read(Player player, Transform model, HandPoser hand, Transform target, IWeaponGripPose original)
         {
             var r = new Rig { OriginalTarget = target, Original = original };
-            var pose = original as GripPose;
+            var pose = original?.TryCast<GripPose>();
             if (target)
             {
                 if (!pose || pose.transform != target || !target.parent || !target.IsChildOf(model) ||
@@ -77,8 +71,8 @@ namespace CClampGrip
             else
             {
 
-                r.Anchor = First(references, player);
-                r.Wrist = First(markers, player);
+                r.Anchor = First(player._gripReferences);
+                r.Wrist = First(player._markers);
                 if (!PoseMap.MarkerFallback(original != null, target, r.Anchor, r.Wrist) || !r.Anchor.parent || !r.Anchor.IsChildOf(model)) return null;
                 r.Fallback = true;
             }
@@ -90,7 +84,7 @@ namespace CClampGrip
             }
             if (!usable)
             {
-                r.animated = palms == null ? null : palms.GetValue(hand) as Transform[];
+                r.animated = hand._firstPersonPalm;
                 if (r.animated == null || r.animated.Length < 16) return null;
             }
             for (var t = r.Anchor.parent; t && t != model; t = t.parent)
@@ -104,13 +98,16 @@ namespace CClampGrip
         public Quaternion Axes { get { return Frame.rotation * axisRotation; } }
     }
 
-    internal sealed class Blend : IWeaponGripPose
+    internal sealed class Blend
     {
-        readonly Quaternion[] fingers = new Quaternion[16];
+        readonly Il2CppStructArray<Quaternion> fingers = new Il2CppStructArray<Quaternion>(16);
+        public readonly GripPose Pose;
+        Quaternion[] bones;
+        Transform poseFrame;
         readonly Quaternion[] start = new Quaternion[16];
         readonly Quaternion[] sources;
         readonly Rig rig;
-        readonly Vector3 goal;
+        Vector3 goal;
         public readonly Transform Target;
         public bool Moving { get; private set; }
         bool custom;
@@ -123,24 +120,45 @@ namespace CClampGrip
         Quaternion thumbCurl, baseCurl, middleCurl, tipCurl;
         Vector3 previousTrim, previousDelta;
         Quaternion previousAxes, previousWrist, previousCorrection;
-        public bool IsCached { get { return true; } }
-        public bool IsAlternative { get { return false; } }
-        public Vector3 Position { get { return Target.position; } }
-        public Quaternion Rotation { get { return Target.rotation; } }
-        public Quaternion this[int i] { get { return fingers[i]; } set { fingers[i] = value; adjusted = false; } }
-
         public Blend(Rig rig)
         {
             this.rig = rig;
             if (rig.Hybrid) sources = new Quaternion[16];
+            // Keep the native pose inactive so Awake never rebuilds its finger cache
+            // and EFT cannot select it as an additional active handguard grip.
+            var obj = new GameObject("CCG.LeftHand");
+            obj.SetActive(false);
+            Target = obj.transform;
+            Target.SetParent(rig.Anchor, false);
+            try
+            {
+                Pose = obj.AddComponent(typeof(GripPose)).Cast<GripPose>();
+                Pose.Hand = GripPose.EHand.Left;
+                Pose.GripType = GripPose.EGripType.Common;
+                Pose.Fingers = fingers;
+                Pose._cached = true;
+            }
+            catch
+            {
+                UnityEngine.Object.Destroy(obj);
+                throw;
+            }
+        }
+
+        void SetDestination(int index)
+        {
+            custom = index != 0;
+            if (!custom) return;
+            bool zhukov = index == (int)GripStyle.ZhukovU;
+            bones = zhukov ? ZhukovPose.Bones : CapturedPose.Bones;
             var relative = Quaternion.Inverse(rig.Axes) * rig.Anchor.rotation;
-            Vector3 shift = CapturedPose.BaseWrist * CapturedPose.Offset;
-            float fraction = rig.Calibrated ? 1f : Mathf.Clamp01(Quaternion.Angle(relative, CapturedPose.Bones[0]) /
-                Quaternion.Angle(CapturedPose.BaseWrist, CapturedPose.Bones[0]));
+            poseFrame = zhukov && ZhukovPose.UseParent(rig) ? rig.Anchor.parent : null;
+            Vector3 shift = zhukov ? (poseFrame ? ZhukovPose.Shift(rig) : Vector3.zero)
+                : CapturedPose.BaseWrist * CapturedPose.Offset;
+            float fraction = zhukov || rig.Calibrated ? 1f : Mathf.Clamp01(Quaternion.Angle(relative, bones[0]) /
+                Mathf.Max(.001f, Quaternion.Angle(CapturedPose.BaseWrist, bones[0])));
             if (!rig.Calibrated) shift.z = 0;
             goal = shift * fraction;
-            Target = new GameObject("CCG.CClamp").transform;
-            Target.SetParent(rig.Anchor, false);
         }
 
         public void Begin(bool alreadyBlending, int index, float seconds)
@@ -150,7 +168,7 @@ namespace CClampGrip
             from = rig.Anchor.InverseTransformPoint(wrist.position);
             rotation = Quaternion.Inverse(rig.Anchor.rotation) * wrist.rotation;
             for (int i=0; i<start.Length; i++) start[i] = alreadyBlending ? fingers[i] : rig.Finger(i);
-            custom = index == 1;
+            SetDestination(index);
             Moving = true;
             elapsed = 0;
             duration = seconds;
@@ -160,7 +178,7 @@ namespace CClampGrip
             out Vector3 position, out Quaternion orientation)
         {
             Vector3 offset = goal;
-            orientation = axes * CapturedPose.Bones[0];
+            orientation = axes * bones[0];
             if (rig.Follows) offset.z = Vector3.Dot(delta, axes * Vector3.forward);
             if (amount > 0f)
             {
@@ -187,7 +205,7 @@ namespace CClampGrip
 
         Quaternion CombinedBone(int i, float amount, Quaternion thumbCorrection, bool reuse)
         {
-            Quaternion q = CapturedPose.Bones[i];
+            Quaternion q = bones[i];
             if (i == 0) return q;
             if (amount > 0f)
             {
@@ -207,7 +225,7 @@ namespace CClampGrip
         {
             var anchor = rig.Anchor;
             float amount = custom && rig.Hybrid ? Mathf.Clamp01(percent * .01f) : 0f;
-            var axes = custom ? rig.Axes : Quaternion.identity;
+            var axes = custom ? (poseFrame ? poseFrame.rotation : rig.Axes) : Quaternion.identity;
             var delta = custom && rig.Follows ? rig.Wrist.position - anchor.position : default(Vector3);
             var wrist = amount > 0f ? rig.Wrist.rotation : Quaternion.identity;
             bool widthChanged = currentWidth != width;
@@ -248,7 +266,7 @@ namespace CClampGrip
                 Target.localRotation = Quaternion.Slerp(rotation, Quaternion.Inverse(anchor.rotation) * endRotation, t);
             }
             Quaternion correction = amount > 0f
-                ? Quaternion.Slerp(Quaternion.identity, Quaternion.Inverse(endRotation) * axes * CapturedPose.Bones[0], .7f)
+                ? Quaternion.Slerp(Quaternion.identity, Quaternion.Inverse(endRotation) * axes * bones[0], .7f)
                 : Quaternion.identity;
             for (int i=0; i<fingers.Length; i++)
             {

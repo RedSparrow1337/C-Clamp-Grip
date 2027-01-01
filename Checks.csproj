@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <NuGetAudit>false</NuGetAudit>
+    <SptRoot Condition="'$(SptRoot)' == '' and Exists('D:\SPT5\BepInEx\interop')">D:\SPT5</SptRoot>
+    <SptRoot Condition="'$(SptRoot)' == ''">$(MSBuildProjectDirectory)\..\..</SptRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\CClampGrip.csproj"/>
+    <Reference Include="$(SptRoot)\BepInEx\core\BepInEx.Core.dll" />
+  </ItemGroup>
+</Project>
